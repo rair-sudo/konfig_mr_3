@@ -57,7 +57,7 @@ def decode_file(program_path: Path) -> list:
     bytecode = program_path.read_bytes()
     try:
         return decode_program(bytecode)
-    except Exception as error:
+    except ValueError as error:
         detail = str(error) or type(error).__name__
         raise InterpreterError(f"Некорректный байткод: {detail}") from error
 
@@ -90,7 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_arguments(argv)
     try:
         run(args.program, args.output, args.start, args.end)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 1
     return 0

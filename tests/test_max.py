@@ -158,18 +158,19 @@ class MaxTests(unittest.TestCase):
         """Пример проходит декодирование, исполнение и выгрузку результатов."""
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             program = directory / "max.bin"
             dump = directory / "max.csv"
             program.write_bytes(encode_example())
             command = [
-                sys.executable, "-m", "src.interpreter", str(program),
-                str(dump), "200", "201",
+                sys.executable, "-X", "utf8", "-m", "src.interpreter",
+                str(program), str(dump), "200", "201",
             ]
             result = subprocess.run(
                 command, cwd=ROOT, capture_output=True, text=True,
-                env=environment, check=False,
+                encoding="utf-8", env=environment, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             with dump.open(encoding="utf-8", newline="") as source:

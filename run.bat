@@ -1,8 +1,8 @@
 @echo off
 setlocal
-pushd "%~dp0"
-if errorlevel 1 exit /b 1
-python -X utf8 -m src.assembler examples\spec.csv output\spec.bin --test
-set "result=%errorlevel%"
+set "errorlevel="
+pushd "%~dp0" || exit /b 1
+python -X utf8 -m src.demo
+set "code=%errorlevel%"
 popd
-exit /b %result%
+exit /b %code%

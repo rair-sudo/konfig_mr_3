@@ -1,15 +1,23 @@
 """Интеграционные тесты интерфейса ассемблера второй стадии."""
 
+import errno
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 PROJECT = Path(__file__).resolve().parents[1]
 SPEC_SOURCE = PROJECT / "examples" / "spec.csv"
+LINK_ERRNOS = {
+    getattr(errno, name)
+    for name in ("EACCES", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP")
+    if hasattr(errno, name)
+}
+LINK_WINERRORS = {1, 50, 1314}
 SPEC_BYTES = bytes.fromhex(
     "EE 32 38 02 00 00 00 "
     "D3 10 D7 00 24 00 00 "
@@ -31,9 +39,10 @@ class AssemblerTest(unittest.TestCase):
         """Запустить настоящий CLI в отдельном процессе Python."""
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
         return subprocess.run(
-            [sys.executable, "-m", "src.assembler", str(source), str(output),
-             *options],
+            [sys.executable, "-X", "utf8", "-m", "src.assembler",
+             str(source), str(output), *options],
             cwd=PROJECT,
             capture_output=True,
             text=True,
@@ -42,6 +51,32 @@ class AssemblerTest(unittest.TestCase):
             check=False,
         )
 
+    def create_link(self, link: Path, source: Path, symbolic: bool) -> None:
+        """Создать ссылку или пропустить только неподдерживаемый сценарий."""
+        try:
+            if symbolic:
+                link.symlink_to(source)
+            else:
+                os.link(source, link)
+        except NotImplementedError as error:
+            self.skipTest(f"Создание ссылки недоступно: {error}")
+        except OSError as error:
+            if (error.errno in LINK_ERRNOS
+                    or getattr(error, "winerror", None) in LINK_WINERRORS):
+                self.skipTest(f"Создание ссылки недоступно: {error}")
+            raise
+
+    def assert_source_preserved(
+        self, source: Path, output: Path, original: bytes
+    ) -> None:
+        """Проверить отказ от перезаписи и сохранность исходного файла."""
+        result = self.run_cli(source, output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("совпадают", result.stderr)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(output.read_bytes(), original)
+
+    @patch.dict(os.environ, {"PYTHONIOENCODING": "cp1251"})
     def test_specification_and_test_mode(self) -> None:
         """Четыре команды сохраняются точно и печатаются построчно."""
         with tempfile.TemporaryDirectory() as directory:
@@ -106,27 +141,31 @@ class AssemblerTest(unittest.TestCase):
             source = Path(directory) / "source.csv"
             original = SPEC_SOURCE.read_bytes()
             source.write_bytes(original)
-            output = source.parent / "." / source.name
-            result = self.run_cli(source, output)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("совпадают", result.stderr)
-            self.assertEqual(source.read_bytes(), original)
+            nested = source.parent / "nested"
+            nested.mkdir()
+            for output in (source, nested / ".." / source.name):
+                with self.subTest(output=output):
+                    self.assert_source_preserved(source, output, original)
 
-    def test_symlink_and_hardlink_to_source(self) -> None:
-        """Символическая или жёсткая ссылка не обходит защиту входа."""
+    def test_symlink_to_source(self) -> None:
+        """Символическая ссылка не обходит защиту входа."""
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.csv"
             original = SPEC_SOURCE.read_bytes()
             source.write_bytes(original)
-            paths = [Path(directory) / "soft", Path(directory) / "hard"]
-            paths[0].symlink_to(source)
-            os.link(source, paths[1])
-            for output in paths:
-                with self.subTest(output=output):
-                    result = self.run_cli(source, output)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("совпадают", result.stderr)
-                    self.assertEqual(source.read_bytes(), original)
+            output = Path(directory) / "soft"
+            self.create_link(output, source, symbolic=True)
+            self.assert_source_preserved(source, output, original)
+
+    def test_hardlink_to_source(self) -> None:
+        """Жёсткая ссылка не обходит защиту входа."""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.csv"
+            original = SPEC_SOURCE.read_bytes()
+            source.write_bytes(original)
+            output = Path(directory) / "hard"
+            self.create_link(output, source, symbolic=False)
+            self.assert_source_preserved(source, output, original)
 
     def test_output_is_directory(self) -> None:
         """Ошибка записи в каталог обрабатывается без traceback."""
@@ -141,7 +180,7 @@ class AssemblerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "loop.csv"
             output = Path(directory) / "out.bin"
-            source.symlink_to(source)
+            self.create_link(source, source, symbolic=True)
             result = self.run_cli(source, output)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Ошибка:", result.stderr)

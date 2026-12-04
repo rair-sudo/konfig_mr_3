@@ -1,14 +1,23 @@
 """Интеграционные тесты запуска интерпретатора как модуля."""
 
 import csv
+import errno
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+LINK_ERRNOS = {
+    getattr(errno, name)
+    for name in ("EACCES", "EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP")
+    if hasattr(errno, name)
+}
+LINK_WINERRORS = {1, 50, 1314}
+MAX_ERROR_LENGTH = 1024
 OPCODES = {"load": 14, "read": 3, "write": 6, "max": 12}
 SHIFTS = {
     "load": (4, 18),
@@ -44,14 +53,30 @@ class InterpreterTests(unittest.TestCase):
         """Запустить CLI в отдельном процессе и собрать его вывод."""
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
         command = [
-            sys.executable, "-m", "src.interpreter", str(self.program),
-            str(self.output), start, end,
+            sys.executable, "-X", "utf8", "-m", "src.interpreter",
+            str(self.program), str(self.output), start, end,
         ]
         return subprocess.run(
             command, cwd=ROOT, capture_output=True, text=True,
-            env=environment, check=False,
+            encoding="utf-8", env=environment, check=False,
         )
+
+    def create_link(self, link: Path, source: Path, symbolic: bool) -> None:
+        """Создать ссылку или пропустить только неподдерживаемый сценарий."""
+        try:
+            if symbolic:
+                link.symlink_to(source)
+            else:
+                os.link(source, link)
+        except NotImplementedError as error:
+            self.skipTest(f"Создание ссылки недоступно: {error}")
+        except OSError as error:
+            if (error.errno in LINK_ERRNOS
+                    or getattr(error, "winerror", None) in LINK_WINERRORS):
+                self.skipTest(f"Создание ссылки недоступно: {error}")
+            raise
 
     def read_dump(self) -> list[dict[str, str]]:
         """Прочитать выгруженный CSV и проверить имена столбцов."""
@@ -65,6 +90,22 @@ class InterpreterTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(result.stderr.strip())
         self.assertNotIn("Traceback", result.stderr)
+
+    def assert_alias_rejected(self, original: bytes) -> None:
+        """Убедиться, что вход и его псевдоним не перезаписаны."""
+        result = self.call_cli()
+        self.assert_failed(result)
+        self.assertIn("различаться", result.stderr)
+        self.assertEqual(self.program.read_bytes(), original)
+        self.assertEqual(self.output.read_bytes(), original)
+
+    def assert_loop_error(self, result: subprocess.CompletedProcess) -> None:
+        """Проверить короткое однострочное сообщение о цикле ссылок."""
+        self.assert_failed(result)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.startswith("Ошибка:"))
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertLessEqual(len(result.stderr), MAX_ERROR_LENGTH)
 
     def test_independent_encoder_matches_given_vectors(self) -> None:
         """Битовая разметка тестов согласована с примерами задания."""
@@ -183,22 +224,59 @@ class InterpreterTests(unittest.TestCase):
                 self.assertFalse(self.output.exists())
 
     def test_same_input_and_output_rejected(self) -> None:
-        """Запрет перезаписи действует для совпадающего пути и ссылок."""
+        """Одинаковые входной и выходной пути не изменяют программу."""
         original = encode("load", 1, 12)
         self.program.write_bytes(original)
-        symlink = self.directory / "symlink.bin"
-        hardlink = self.directory / "hardlink.bin"
-        symlink.symlink_to(self.program)
-        os.link(self.program, hardlink)
-        for output in (self.program, symlink, hardlink):
-            with self.subTest(output=output):
-                self.output = output
-                self.assert_failed(self.call_cli())
-                self.assertEqual(self.program.read_bytes(), original)
+        self.output = self.program
+        self.assert_alias_rejected(original)
 
+    def test_symlink_to_input_rejected(self) -> None:
+        """Символическая ссылка на программу не обходит запрет перезаписи."""
+        original = encode("load", 1, 12)
+        self.program.write_bytes(original)
+        self.output = self.directory / "symlink.bin"
+        self.create_link(self.output, self.program, symbolic=True)
+        self.assert_alias_rejected(original)
+
+    def test_hardlink_to_input_rejected(self) -> None:
+        """Жёсткая ссылка на программу не обходит запрет перезаписи."""
+        original = encode("load", 1, 12)
+        self.program.write_bytes(original)
+        self.output = self.directory / "hardlink.bin"
+        self.create_link(self.output, self.program, symbolic=False)
+        self.assert_alias_rejected(original)
+
+    def test_input_symlink_loop_preserves_output(self) -> None:
+        """Циклическая ссылка входа не изменяет уже существующий дамп."""
+        self.output.parent.mkdir(parents=True)
+        self.output.write_text("preserve", encoding="utf-8")
+        self.create_link(self.program, self.program, symbolic=True)
+        target = self.program.readlink()
+        result = self.call_cli()
+        self.assert_loop_error(result)
+        self.assertTrue(self.program.is_symlink())
+        self.assertEqual(self.program.readlink(), target)
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "preserve")
+
+    def test_output_symlink_loop_preserves_input(self) -> None:
+        """Циклическая ссылка выхода не изменяет программу или ссылку."""
+        original = encode("load", 1, 12)
+        self.program.write_bytes(original)
+        self.output.parent.mkdir(parents=True)
+        self.create_link(self.output, self.output, symbolic=True)
+        target = self.output.readlink()
+        result = self.call_cli()
+        self.assert_loop_error(result)
+        self.assertEqual(self.program.read_bytes(), original)
+        self.assertTrue(self.output.is_symlink())
+        self.assertEqual(self.output.readlink(), target)
+
+    @patch.dict(os.environ, {"PYTHONIOENCODING": "cp1251"})
     def test_missing_input_reports_error(self) -> None:
         """Несуществующий входной файл выдаёт сообщение, а не трассировку."""
-        self.assert_failed(self.call_cli())
+        result = self.call_cli()
+        self.assert_failed(result)
+        self.assertIn("Ошибка:", result.stderr)
         self.assertFalse(self.output.exists())
 
 
