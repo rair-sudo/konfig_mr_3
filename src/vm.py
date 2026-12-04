@@ -1,4 +1,4 @@
-"""Исполнение команд УВМ с отдельной памятью данных."""
+"""Исполнение команд УВМ с отдельной памятью данных и операцией max."""
 
 from src.language import Instruction
 
@@ -30,9 +30,8 @@ class VirtualMachine:
             "load": (self._load, 2),
             "read": (self._read, 3),
             "write": (self._write, 3),
+            "max": (self._max, 4),
         }
-        if instruction.name == "max":
-            raise VmError("Команда max не поддерживается на этапе 3")
         if instruction.name not in handlers:
             raise VmError(f"Неизвестная команда: {instruction.name}")
         handler, operand_count = handlers[instruction.name]
@@ -75,3 +74,15 @@ class VirtualMachine:
         self._check_field(offset, OFFSET_LIMIT, "Смещение D")
         destination = self._address(self.memory[pointer] + offset)
         self.memory[destination] = self.memory[source]
+
+    def _max(self, operands: tuple[int, ...]) -> None:
+        """Сохранить максимум прямого и косвенного операндов в E."""
+        offset, first_address, pointer, destination = operands
+        self._check_field(offset, OFFSET_LIMIT, "Смещение B")
+        self._address(first_address)
+        self._address(pointer)
+        self._address(destination)
+        second_address = self._address(self.memory[pointer] + offset)
+        first = self.memory[first_address]
+        second = self.memory[second_address]
+        self.memory[destination] = max(first, second)
