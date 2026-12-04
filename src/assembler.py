@@ -1,37 +1,52 @@
-"""Разбор программы УВМ без формирования машинного кода."""
+"""Ассемблирование CSV-программ УВМ в двоичный формат."""
 
 import argparse
 import sys
 from pathlib import Path
 
-from .language import FIELD_NAMES, OPCODES, Instruction, parse_source
+from .codec import encode_program
+from .language import INSTRUCTION_BYTES, parse_source
 
 
-def format_instruction(instruction: Instruction) -> str:
-    """Представить код операции и операнды в порядке спецификации."""
-    fields = [f"A={OPCODES[instruction.name]}"]
-    fields.extend(
-        f"{name}={value}"
-        for name, value in zip(FIELD_NAMES, instruction.operands)
-    )
-    return f"{instruction.name}: " + ", ".join(fields)
+def check_output_path(source: Path, output: Path) -> None:
+    """Запретить запись в исходный файл, включая жёсткие ссылки."""
+    if source.resolve() == output.resolve():
+        raise ValueError("входной и выходной файлы совпадают")
+    if output.exists() and source.samefile(output):
+        raise ValueError("входной и выходной файлы совпадают")
+
+
+def print_bytes(data: bytes) -> None:
+    """Напечатать каждую команду отдельной строкой шестнадцатеричных байтов."""
+    for offset in range(0, len(data), INSTRUCTION_BYTES):
+        instruction = data[offset:offset + INSTRUCTION_BYTES]
+        print(", ".join(f"0x{byte:02X}" for byte in instruction))
+
+
+def assemble(source: Path, output: Path, test: bool) -> None:
+    """Прочитать и записать программу, затем сообщить размер и байты."""
+    check_output_path(source, output)
+    instructions = parse_source(source)
+    data = encode_program(instructions)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(data)
+    print(f"Размер двоичного файла: {len(data)} байт")
+    if test:
+        print_bytes(data)
 
 
 def main() -> int:
-    """Прочитать исходную программу; в режиме теста вывести её поля."""
-    parser = argparse.ArgumentParser(description="Ассемблер УВМ: этап 1")
+    """Обработать параметры командной строки и ошибки ассемблирования."""
+    parser = argparse.ArgumentParser(description="Ассемблер УВМ: этап 2")
     parser.add_argument("source", type=Path, help="исходная программа CSV")
-    parser.add_argument("output", type=Path, help="путь результата на этапе 2")
-    parser.add_argument("--test", action="store_true", help="вывести поля")
+    parser.add_argument("output", type=Path, help="выходной двоичный файл")
+    parser.add_argument("--test", action="store_true", help="вывести байты")
     args = parser.parse_args()
     try:
-        instructions = parse_source(args.source)
-    except (OSError, UnicodeError, ValueError) as error:
+        assemble(args.source, args.output, args.test)
+    except (OSError, UnicodeError, ValueError, RuntimeError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 1
-    if args.test:
-        for instruction in instructions:
-            print(format_instruction(instruction))
     return 0
 
 
